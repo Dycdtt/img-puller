@@ -1,6 +1,7 @@
 package com.example.danboorugrabber
 
 import android.os.Bundle
+import android.os.Environment
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.horizontalScroll
@@ -43,9 +44,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,6 +71,22 @@ class MainActivity : ComponentActivity() {
 
 private data class RatingOption(val code: String, val label: String)
 
+private data class DanbooruPost(
+    val id: Long,
+    val ext: String,
+    val fileUrl: String?,
+    val isMediaOrZip: Boolean
+)
+
+private enum class DownloadResult {
+    SAVED,
+    SKIPPED,
+    FAILED
+}
+
+private const val USER_AGENT = "DanbooruGrabberAndroid/1.0 (Termux-Actions)"
+private val MEDIA_OR_ZIP_EXTS = setOf("mp4", "webm", "zip", "ugoira")
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DanbooruGrabberScreen() {
@@ -70,7 +97,7 @@ private fun DanbooruGrabberScreen() {
     var tag2 by remember { mutableStateOf("") }
     var selectedRating by remember { mutableStateOf("s") }
     var limitText by remember { mutableStateOf("10") }
-    var includeMediaAndZip by remember { mutableStateOf(false) }
+    var includeMediaAndZip by remember { mutableStateOf(true) }
     var autoNoMedia by remember { mutableStateOf(true) }
     var lowBandwidthMode by remember { mutableStateOf(true) }
 
@@ -89,6 +116,11 @@ private fun DanbooruGrabberScreen() {
     )
     val quickTags = listOf("1girl", "solo", "scenery", "cat_ears", "original")
 
+    fun pushLog(msg: String) {
+        if (logs.size >= 140) logs.removeAt(logs.lastIndex)
+        logs.add(0, msg)
+    }
+
     fun appendTag(tag: String) {
         if (tag1.isBlank()) tag1 = tag
         else if (tag2.isBlank() && tag2 != tag) tag2 = tag
@@ -102,7 +134,7 @@ private fun DanbooruGrabberScreen() {
                     Column {
                         Text("Danbooru Grabber", fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = if (lowBandwidthMode) "3M 節流模式：低併發 / 分流" else "標準模式",
+                            text = if (lowBandwidthMode) "3M 節流模式：逾時保護 / 串流寫檔" else "標準模式",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -290,28 +322,98 @@ private fun DanbooruGrabberScreen() {
                                 enabled = job == null,
                                 onClick = {
                                     val total = (limitText.toIntOrNull() ?: 10).coerceIn(1, 200)
+                                    val userTags = listOf(tag1, tag2)
+                                        .map { it.trim() }
+                                        .filter { it.isNotEmpty() }
+                                        .take(2)
+                                    val queryTags = userTags + "rating:$selectedRating"
+                                    val ratingCode = selectedRating
+                                    val keepMedia = includeMediaAndZip
+                                    val writeNoMedia = autoNoMedia
+                                    val throttle = lowBandwidthMode
+
                                     targetTotal = total
                                     doneCount = 0
                                     skipCount = 0
                                     failCount = 0
-                                    val tagsQuery = listOf(tag1, tag2)
-                                        .filter { it.isNotBlank() }
-                                        .plus("rating:$selectedRating")
-                                        .joinToString(" ")
-
-                                    logs.add(0, "準備查詢: $tagsQuery | media=$includeMediaAndZip | nomedia=$autoNoMedia")
-                                    currentStatus = "連線中（請在此接上你的 API 與下載函式）..."
+                                    currentStatus = "查詢 Danbooru JSON..."
+                                    pushLog("查詢: ${queryTags.joinToString(" ")} (limit=$total)")
 
                                     job = scope.launch {
-                                        val stepDelay = if (lowBandwidthMode) 450L else 120L
-                                        for (i in 1..total) {
-                                            delay(stepDelay)
-                                            doneCount++
-                                            currentStatus = "處理第 $i / $total 筆"
-                                            if (logs.size > 120) logs.removeAt(logs.lastIndex)
-                                            logs.add(0, "[$i/$total] rating/$selectedRating -> 已排隊")
+                                        val targetDir = ensureRatingDir(ratingCode, writeNoMedia) { note ->
+                                            pushLog(note)
                                         }
-                                        currentStatus = "已完成（示範佇列，請接回實際抓圖邏輯）"
+                                        pushLog("目標目錄: ${targetDir.absolutePath}")
+
+                                        val posts = try {
+                                            withContext(Dispatchers.IO) {
+                                                fetchDanbooruPosts(queryTags, total, throttle)
+                                            }
+                                        } catch (e: Exception) {
+                                            failCount = total
+                                            currentStatus = "JSON 查詢失敗：${e.message ?: "網路錯誤"}"
+                                            pushLog("ERROR JSON: ${e.javaClass.simpleName}: ${e.message}")
+                                            job = null
+                                            return@launch
+                                        }
+
+                                        if (posts.isEmpty()) {
+                                            currentStatus = "查無符合條件的貼文"
+                                            pushLog("INFO: 回傳 0 筆資料")
+                                            job = null
+                                            return@launch
+                                        }
+
+                                        targetTotal = posts.size
+                                        for ((idx, post) in posts.withIndex()) {
+                                            if (!isActive) break
+                                            val num = idx + 1
+                                            currentStatus = "處理第 $num / ${posts.size} 筆 (id=${post.id})"
+
+                                            if (post.isMediaOrZip && !keepMedia) {
+                                                skipCount++
+                                                pushLog("SKIP [${post.id}.${post.ext}] 已關閉影音/zip")
+                                                continue
+                                            }
+
+                                            val url = post.fileUrl
+                                            if (url.isNullOrBlank()) {
+                                                skipCount++
+                                                pushLog("SKIP [${post.id}] 無可用檔案網址")
+                                                continue
+                                            }
+
+                                            val outFile = File(targetDir, "${post.id}.${post.ext}")
+                                            val result = downloadWithRetry(
+                                                url = url,
+                                                outFile = outFile,
+                                                lowBandwidthMode = throttle
+                                            )
+                                            when (result) {
+                                                DownloadResult.SAVED -> {
+                                                    doneCount++
+                                                    pushLog("OK [${outFile.name}]")
+                                                }
+                                                DownloadResult.SKIPPED -> {
+                                                    skipCount++
+                                                    pushLog("SKIP [${outFile.name}] 已存在")
+                                                }
+                                                DownloadResult.FAILED -> {
+                                                    failCount++
+                                                    pushLog("FAIL [${outFile.name}] 下載逾時或失敗")
+                                                }
+                                            }
+
+                                            if (throttle && idx < posts.lastIndex) {
+                                                delay(350L)
+                                            }
+                                        }
+
+                                        currentStatus = if (isActive) {
+                                            "完成：成功 $doneCount / 跳過 $skipCount / 失敗 $failCount"
+                                        } else {
+                                            "已停止：成功 $doneCount / 跳過 $skipCount / 失敗 $failCount"
+                                        }
                                         job = null
                                     }
                                 },
@@ -326,7 +428,7 @@ private fun DanbooruGrabberScreen() {
                                     job?.cancel()
                                     job = null
                                     currentStatus = "已手動停止"
-                                    logs.add(0, "使用者停止任務")
+                                    pushLog("使用者停止任務")
                                 },
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -352,7 +454,7 @@ private fun DanbooruGrabberScreen() {
                             Text("尚無紀錄", fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "點上方快速標籤或輸入 1～2 個標籤後按「開始抓取」。目標資料夾會依分級建立子目錄，並視開關寫入 .nomedia。",
+                                "輸入 1～2 個標籤後按「開始抓取」。檔案會存入 Pictures/DanbooruGrabber/rating/<分級>，並視開關寫入 .nomedia。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -369,6 +471,125 @@ private fun DanbooruGrabberScreen() {
                 }
             }
         }
+    }
+}
+
+private fun ensureRatingDir(ratingCode: String, writeNoMedia: Boolean, log: (String) -> Unit): File {
+    val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+    val safeRating = ratingCode.lowercase().filter { it in 'a'..'z' }.ifEmpty { "s" }
+    val dir = File(base, "DanbooruGrabber/rating/$safeRating")
+    if (!dir.exists()) {
+        dir.mkdirs()
+    }
+    if (writeNoMedia) {
+        val noMedia = File(dir, ".nomedia")
+        if (!noMedia.exists()) {
+            runCatching {
+                noMedia.createNewFile()
+                log("已建立 .nomedia")
+            }.onFailure {
+                log("WARN: 建立 .nomedia 失敗 (${it.message})")
+            }
+        }
+    }
+    return dir
+}
+
+private fun fetchDanbooruPosts(
+    queryTags: List<String>,
+    limit: Int,
+    lowBandwidthMode: Boolean
+): List<DanbooruPost> {
+    val encodedTags = URLEncoder.encode(queryTags.joinToString(" "), StandardCharsets.UTF_8.name())
+    val safeLimit = limit.coerceIn(1, 200)
+    val endpoint = "https://danbooru.donmai.us/posts.json?tags=$encodedTags&limit=$safeLimit"
+    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = if (lowBandwidthMode) 20_000 else 12_000
+        readTimeout = if (lowBandwidthMode) 30_000 else 20_000
+        setRequestProperty("User-Agent", USER_AGENT)
+        setRequestProperty("Accept", "application/json")
+    }
+
+    return try {
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            error("HTTP $code")
+        }
+        val body = conn.inputStream.bufferedReader().use { it.readText() }
+        val arr = JSONArray(body)
+        val out = ArrayList<DanbooruPost>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optLong("id", -1L)
+            if (id <= 0L) continue
+            val ext = obj.optString("file_ext", "jpg").lowercase().ifBlank { "jpg" }
+            val fileUrl = obj.optString("file_url").takeIf { it.isNotBlank() && it != "null" }
+                ?: obj.optString("large_file_url").takeIf { it.isNotBlank() && it != "null" }
+            val isMediaOrZip = ext in MEDIA_OR_ZIP_EXTS
+            out.add(DanbooruPost(id = id, ext = ext, fileUrl = fileUrl, isMediaOrZip = isMediaOrZip))
+        }
+        out
+    } finally {
+        conn.disconnect()
+    }
+}
+
+private suspend fun downloadWithRetry(
+    url: String,
+    outFile: File,
+    lowBandwidthMode: Boolean
+): DownloadResult {
+    if (outFile.exists() && outFile.length() > 0L) {
+        return DownloadResult.SKIPPED
+    }
+    val maxAttempts = if (lowBandwidthMode) 3 else 2
+    for (attempt in 1..maxAttempts) {
+        val ok = withContext(Dispatchers.IO) {
+            downloadOnce(url, outFile, lowBandwidthMode)
+        }
+        if (ok) return DownloadResult.SAVED
+        if (attempt < maxAttempts) {
+            delay(if (lowBandwidthMode) 1500L * attempt else 600L)
+        }
+    }
+    return DownloadResult.FAILED
+}
+
+private fun downloadOnce(url: String, outFile: File, lowBandwidthMode: Boolean): Boolean {
+    val tmpFile = File(outFile.parentFile, "${outFile.name}.part")
+    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = true
+        connectTimeout = if (lowBandwidthMode) 20_000 else 12_000
+        readTimeout = if (lowBandwidthMode) 45_000 else 25_000
+        setRequestProperty("User-Agent", USER_AGENT)
+    }
+    return try {
+        val code = conn.responseCode
+        if (code !in 200..299) return false
+        val buffer = ByteArray(if (lowBandwidthMode) 8 * 1024 else 32 * 1024)
+        conn.inputStream.use { input ->
+            FileOutputStream(tmpFile).use { output ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    output.write(buffer, 0, read)
+                }
+                output.flush()
+            }
+        }
+        if (tmpFile.length() <= 0L) {
+            tmpFile.delete()
+            return false
+        }
+        if (outFile.exists()) outFile.delete()
+        tmpFile.renameTo(outFile)
+    } catch (_: Exception) {
+        tmpFile.delete()
+        false
+    } finally {
+        conn.disconnect()
     }
 }
 
