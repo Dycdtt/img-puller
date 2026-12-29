@@ -1,9 +1,17 @@
 package com.example.danboorugrabber
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -41,9 +49,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -69,7 +79,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class RatingOption(val code: String, val label: String)
+private data class RatingOption(val code: String, val folder: String, val label: String)
 
 private data class DanbooruPost(
     val id: Long,
@@ -90,12 +100,13 @@ private val MEDIA_OR_ZIP_EXTS = setOf("mp4", "webm", "zip", "ugoira")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DanbooruGrabberScreen() {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var job by remember { mutableStateOf<Job?>(null) }
 
     var tag1 by remember { mutableStateOf("") }
     var tag2 by remember { mutableStateOf("") }
-    var selectedRating by remember { mutableStateOf("s") }
+    var selectedRating by remember { mutableStateOf("e") }
     var limitText by remember { mutableStateOf("10") }
     var includeMediaAndZip by remember { mutableStateOf(true) }
     var autoNoMedia by remember { mutableStateOf(true) }
@@ -105,16 +116,49 @@ private fun DanbooruGrabberScreen() {
     var skipCount by remember { mutableIntStateOf(0) }
     var failCount by remember { mutableIntStateOf(0) }
     var targetTotal by remember { mutableIntStateOf(0) }
-    var currentStatus by remember { mutableStateOf("待機中（建議 3M 網路先用小批次）") }
+    var currentStatus by remember { mutableStateOf("待機中（儲存至 Download/danbooru/<分級>）") }
 
     val logs = remember { mutableStateListOf<String>() }
     val ratings = listOf(
-        RatingOption("g", "General"),
-        RatingOption("s", "Sensitive"),
-        RatingOption("q", "Questionable"),
-        RatingOption("e", "Explicit")
+        RatingOption("g", "general", "General"),
+        RatingOption("s", "sensitive", "Sensitive"),
+        RatingOption("q", "questionable", "Questionable"),
+        RatingOption("e", "explicit", "Explicit")
     )
+    val currentRatingOpt = ratings.firstOrNull { it.code == selectedRating } ?: ratings[3]
     val quickTags = listOf("1girl", "solo", "scenery", "cat_ears", "original")
+
+    val legacyPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        logs.add(0, if (granted) "已取得儲存權限" else "未取得儲存權限")
+    }
+
+    fun hasStorageAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun requestStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                }
+                context.startActivity(intent)
+            }.onFailure {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        } else {
+            legacyPermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
 
     fun pushLog(msg: String) {
         if (logs.size >= 140) logs.removeAt(logs.lastIndex)
@@ -264,6 +308,15 @@ private fun DanbooruGrabberScreen() {
                                 onCheckedChange = { lowBandwidthMode = it }
                             )
                         }
+
+                        if (!hasStorageAccess()) {
+                            OutlinedButton(
+                                onClick = { requestStorageAccess() },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("授予儲存權限（寫入 Download/danbooru）")
+                            }
+                        }
                     }
                 }
             }
@@ -285,7 +338,7 @@ private fun DanbooruGrabberScreen() {
                                 shape = MaterialTheme.shapes.small
                             ) {
                                 Text(
-                                    text = "rating/$selectedRating",
+                                    text = "danbooru/${currentRatingOpt.folder}",
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     style = MaterialTheme.typography.labelMedium
                                 )
@@ -321,13 +374,18 @@ private fun DanbooruGrabberScreen() {
                             Button(
                                 enabled = job == null,
                                 onClick = {
+                                    if (!hasStorageAccess()) {
+                                        pushLog("WARN: 尚未取得完整儲存權限，先嘗試彈出授權頁")
+                                        requestStorageAccess()
+                                    }
+
                                     val total = (limitText.toIntOrNull() ?: 10).coerceIn(1, 200)
                                     val userTags = listOf(tag1, tag2)
                                         .map { it.trim() }
                                         .filter { it.isNotEmpty() }
                                         .take(2)
-                                    val queryTags = userTags + "rating:$selectedRating"
-                                    val ratingCode = selectedRating
+                                    val queryTags = userTags + "rating:${currentRatingOpt.code}"
+                                    val folderName = currentRatingOpt.folder
                                     val keepMedia = includeMediaAndZip
                                     val writeNoMedia = autoNoMedia
                                     val throttle = lowBandwidthMode
@@ -340,7 +398,7 @@ private fun DanbooruGrabberScreen() {
                                     pushLog("查詢: ${queryTags.joinToString(" ")} (limit=$total)")
 
                                     job = scope.launch {
-                                        val targetDir = ensureRatingDir(ratingCode, writeNoMedia) { note ->
+                                        val targetDir = ensureDownloadRatingDir(context, folderName, writeNoMedia) { note ->
                                             pushLog(note)
                                         }
                                         pushLog("目標目錄: ${targetDir.absolutePath}")
@@ -454,7 +512,7 @@ private fun DanbooruGrabberScreen() {
                             Text("尚無紀錄", fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "輸入 1～2 個標籤後按「開始抓取」。檔案會存入 Pictures/DanbooruGrabber/rating/<分級>，並視開關寫入 .nomedia。",
+                                "輸入 1～2 個標籤後按「開始抓取」。檔案會存入 Download/danbooru/<分級>，並視開關寫入 .nomedia。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -474,13 +532,23 @@ private fun DanbooruGrabberScreen() {
     }
 }
 
-private fun ensureRatingDir(ratingCode: String, writeNoMedia: Boolean, log: (String) -> Unit): File {
-    val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-    val safeRating = ratingCode.lowercase().filter { it in 'a'..'z' }.ifEmpty { "s" }
-    val dir = File(base, "DanbooruGrabber/rating/$safeRating")
-    if (!dir.exists()) {
-        dir.mkdirs()
+private fun ensureDownloadRatingDir(
+    context: android.content.Context,
+    folderName: String,
+    writeNoMedia: Boolean,
+    log: (String) -> Unit
+): File {
+    val downloadRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    val preferredDir = File(downloadRoot, "danbooru/$folderName")
+    val dir = if (preferredDir.exists() || preferredDir.mkdirs()) {
+        preferredDir
+    } else {
+        val fallback = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "danbooru/$folderName")
+        fallback.mkdirs()
+        log("WARN: Download 目錄無法建立，改用備援目錄")
+        fallback
     }
+
     if (writeNoMedia) {
         val noMedia = File(dir, ".nomedia")
         if (!noMedia.exists()) {
