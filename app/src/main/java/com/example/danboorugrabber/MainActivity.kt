@@ -1,13 +1,13 @@
 package com.example.danboorugrabber
 
 import android.Manifest
-import android.content.Intent
+import android.content.ContentValues
+import android.content.Context
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.provider.Settings
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -116,7 +116,7 @@ private fun DanbooruGrabberScreen() {
     var skipCount by remember { mutableIntStateOf(0) }
     var failCount by remember { mutableIntStateOf(0) }
     var targetTotal by remember { mutableIntStateOf(0) }
-    var currentStatus by remember { mutableStateOf("待機中（儲存至 Download/danbooru/<分級>）") }
+    var currentStatus by remember { mutableStateOf("待機中（Android 10+ 走 MediaStore 下載）") }
 
     val logs = remember { mutableStateListOf<String>() }
     val ratings = listOf(
@@ -131,33 +131,7 @@ private fun DanbooruGrabberScreen() {
     val legacyPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        logs.add(0, if (granted) "已取得儲存權限" else "未取得儲存權限")
-    }
-
-    fun hasStorageAccess(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
-    fun requestStorageAccess() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                    data = Uri.parse("package:${context.packageName}")
-                }
-                context.startActivity(intent)
-            }.onFailure {
-                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-            }
-        } else {
-            legacyPermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
+        logs.add(0, if (granted) "已取得舊版儲存權限" else "未取得舊版儲存權限")
     }
 
     fun pushLog(msg: String) {
@@ -178,7 +152,7 @@ private fun DanbooruGrabberScreen() {
                     Column {
                         Text("Danbooru Grabber", fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = if (lowBandwidthMode) "3M 節流模式：逾時保護 / 串流寫檔" else "標準模式",
+                            text = if (lowBandwidthMode) "3M 節流模式：MediaStore / 備援" else "標準模式",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -309,12 +283,18 @@ private fun DanbooruGrabberScreen() {
                             )
                         }
 
-                        if (!hasStorageAccess()) {
-                            OutlinedButton(
-                                onClick = { requestStorageAccess() },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("授予儲存權限（寫入 Download/danbooru）")
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                OutlinedButton(
+                                    onClick = { legacyPermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("授予儲存權限（Android 9 以下）")
+                                }
                             }
                         }
                     }
@@ -338,7 +318,7 @@ private fun DanbooruGrabberScreen() {
                                 shape = MaterialTheme.shapes.small
                             ) {
                                 Text(
-                                    text = "danbooru/${currentRatingOpt.folder}",
+                                    text = "Download/danbooru/${currentRatingOpt.folder}",
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     style = MaterialTheme.typography.labelMedium
                                 )
@@ -374,11 +354,6 @@ private fun DanbooruGrabberScreen() {
                             Button(
                                 enabled = job == null,
                                 onClick = {
-                                    if (!hasStorageAccess()) {
-                                        pushLog("WARN: 尚未取得完整儲存權限，先嘗試彈出授權頁")
-                                        requestStorageAccess()
-                                    }
-
                                     val total = (limitText.toIntOrNull() ?: 10).coerceIn(1, 200)
                                     val userTags = listOf(tag1, tag2)
                                         .map { it.trim() }
@@ -398,10 +373,20 @@ private fun DanbooruGrabberScreen() {
                                     pushLog("查詢: ${queryTags.joinToString(" ")} (limit=$total)")
 
                                     job = scope.launch {
-                                        val targetDir = ensureDownloadRatingDir(context, folderName, writeNoMedia) { note ->
-                                            pushLog(note)
+                                        val relDir = "Download/danbooru/$folderName"
+                                        val fallbackDir = File(
+                                            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                                            "danbooru/$folderName"
+                                        ).apply { mkdirs() }
+
+                                        if (writeNoMedia) {
+                                            val noMedia = File(fallbackDir, ".nomedia")
+                                            if (!noMedia.exists()) {
+                                                runCatching { noMedia.createNewFile() }
+                                                    .onSuccess { pushLog("備援目錄已建 .nomedia（MediaStore 無法直接寫入根目錄 .nomedia）") }
+                                            }
                                         }
-                                        pushLog("目標目錄: ${targetDir.absolutePath}")
+                                        pushLog("目標: $relDir（備援: ${fallbackDir.absolutePath}）")
 
                                         val posts = try {
                                             withContext(Dispatchers.IO) {
@@ -441,24 +426,30 @@ private fun DanbooruGrabberScreen() {
                                                 continue
                                             }
 
-                                            val outFile = File(targetDir, "${post.id}.${post.ext}")
-                                            val result = downloadWithRetry(
-                                                url = url,
-                                                outFile = outFile,
-                                                lowBandwidthMode = throttle
-                                            )
+                                            val fileName = "${post.id}.${post.ext}"
+                                            val result = withContext(Dispatchers.IO) {
+                                                savePostWithRetry(
+                                                    context = context,
+                                                    folderName = folderName,
+                                                    fileName = fileName,
+                                                    ext = post.ext,
+                                                    url = url,
+                                                    fallbackDir = fallbackDir,
+                                                    lowBandwidthMode = throttle
+                                                )
+                                            }
                                             when (result) {
                                                 DownloadResult.SAVED -> {
                                                     doneCount++
-                                                    pushLog("OK [${outFile.name}]")
+                                                    pushLog("OK [$fileName]")
                                                 }
                                                 DownloadResult.SKIPPED -> {
                                                     skipCount++
-                                                    pushLog("SKIP [${outFile.name}] 已存在")
+                                                    pushLog("SKIP [$fileName] 已存在")
                                                 }
                                                 DownloadResult.FAILED -> {
                                                     failCount++
-                                                    pushLog("FAIL [${outFile.name}] 下載逾時或失敗")
+                                                    pushLog("FAIL [$fileName] 下載逾時或失敗")
                                                 }
                                             }
 
@@ -512,7 +503,7 @@ private fun DanbooruGrabberScreen() {
                             Text("尚無紀錄", fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "輸入 1～2 個標籤後按「開始抓取」。檔案會存入 Download/danbooru/<分級>，並視開關寫入 .nomedia。",
+                                "不用開「所有檔案存取」也能抓圖；Android 10+ 會寫入 Download/danbooru/<分級>。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -530,37 +521,6 @@ private fun DanbooruGrabberScreen() {
             }
         }
     }
-}
-
-private fun ensureDownloadRatingDir(
-    context: android.content.Context,
-    folderName: String,
-    writeNoMedia: Boolean,
-    log: (String) -> Unit
-): File {
-    val downloadRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-    val preferredDir = File(downloadRoot, "danbooru/$folderName")
-    val dir = if (preferredDir.exists() || preferredDir.mkdirs()) {
-        preferredDir
-    } else {
-        val fallback = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "danbooru/$folderName")
-        fallback.mkdirs()
-        log("WARN: Download 目錄無法建立，改用備援目錄")
-        fallback
-    }
-
-    if (writeNoMedia) {
-        val noMedia = File(dir, ".nomedia")
-        if (!noMedia.exists()) {
-            runCatching {
-                noMedia.createNewFile()
-                log("已建立 .nomedia")
-            }.onFailure {
-                log("WARN: 建立 .nomedia 失敗 (${it.message})")
-            }
-        }
-    }
-    return dir
 }
 
 private fun fetchDanbooruPosts(
@@ -581,9 +541,7 @@ private fun fetchDanbooruPosts(
 
     return try {
         val code = conn.responseCode
-        if (code !in 200..299) {
-            error("HTTP $code")
-        }
+        if (code !in 200..299) error("HTTP $code")
         val body = conn.inputStream.bufferedReader().use { it.readText() }
         val arr = JSONArray(body)
         val out = ArrayList<DanbooruPost>(arr.length())
@@ -594,6 +552,7 @@ private fun fetchDanbooruPosts(
             val ext = obj.optString("file_ext", "jpg").lowercase().ifBlank { "jpg" }
             val fileUrl = obj.optString("file_url").takeIf { it.isNotBlank() && it != "null" }
                 ?: obj.optString("large_file_url").takeIf { it.isNotBlank() && it != "null" }
+                ?: obj.optString("preview_file_url").takeIf { it.isNotBlank() && it != "null" }
             val isMediaOrZip = ext in MEDIA_OR_ZIP_EXTS
             out.add(DanbooruPost(id = id, ext = ext, fileUrl = fileUrl, isMediaOrZip = isMediaOrZip))
         }
@@ -603,20 +562,21 @@ private fun fetchDanbooruPosts(
     }
 }
 
-private suspend fun downloadWithRetry(
+private suspend fun savePostWithRetry(
+    context: Context,
+    folderName: String,
+    fileName: String,
+    ext: String,
     url: String,
-    outFile: File,
+    fallbackDir: File,
     lowBandwidthMode: Boolean
 ): DownloadResult {
-    if (outFile.exists() && outFile.length() > 0L) {
-        return DownloadResult.SKIPPED
-    }
     val maxAttempts = if (lowBandwidthMode) 3 else 2
     for (attempt in 1..maxAttempts) {
-        val ok = withContext(Dispatchers.IO) {
-            downloadOnce(url, outFile, lowBandwidthMode)
+        val res = withContext(Dispatchers.IO) {
+            savePostOnce(context, folderName, fileName, ext, url, fallbackDir, lowBandwidthMode)
         }
-        if (ok) return DownloadResult.SAVED
+        if (res != DownloadResult.FAILED) return res
         if (attempt < maxAttempts) {
             delay(if (lowBandwidthMode) 1500L * attempt else 600L)
         }
@@ -624,8 +584,15 @@ private suspend fun downloadWithRetry(
     return DownloadResult.FAILED
 }
 
-private fun downloadOnce(url: String, outFile: File, lowBandwidthMode: Boolean): Boolean {
-    val tmpFile = File(outFile.parentFile, "${outFile.name}.part")
+private fun savePostOnce(
+    context: Context,
+    folderName: String,
+    fileName: String,
+    ext: String,
+    url: String,
+    fallbackDir: File,
+    lowBandwidthMode: Boolean
+): DownloadResult {
     val conn = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"
         instanceFollowRedirects = true
@@ -635,29 +602,96 @@ private fun downloadOnce(url: String, outFile: File, lowBandwidthMode: Boolean):
     }
     return try {
         val code = conn.responseCode
-        if (code !in 200..299) return false
+        if (code !in 200..299) return DownloadResult.FAILED
         val buffer = ByteArray(if (lowBandwidthMode) 8 * 1024 else 32 * 1024)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/danbooru/$folderName/"
+            val resolver = context.contentResolver
+            val mime = when (ext) {
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "mp4" -> "video/mp4"
+                "webm" -> "video/webm"
+                "zip" -> "application/zip"
+                else -> "image/jpeg"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return writeFallback(conn, File(fallbackDir, fileName), buffer)
+
+            var totalBytes = 0L
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    conn.inputStream.use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                            totalBytes += read
+                        }
+                        out.flush()
+                    }
+                } ?: return DownloadResult.FAILED
+
+                if (totalBytes <= 0L) {
+                    resolver.delete(uri, null, null)
+                    return DownloadResult.FAILED
+                }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                DownloadResult.SAVED
+            } catch (_: Exception) {
+                resolver.delete(uri, null, null)
+                DownloadResult.FAILED
+            }
+        } else {
+            val outFile = File(
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "danbooru/$folderName").apply { mkdirs() },
+                fileName
+            )
+            if (outFile.exists() && outFile.length() > 0L) return DownloadResult.SKIPPED
+            writeFallback(conn, outFile, buffer)
+        }
+    } catch (_: Exception) {
+        DownloadResult.FAILED
+    } finally {
+        conn.disconnect()
+    }
+}
+
+private fun writeFallback(conn: HttpURLConnection, outFile: File, buffer: ByteArray): DownloadResult {
+    val tmpFile = File(outFile.parentFile, "${outFile.name}.part")
+    return try {
+        var total = 0L
         conn.inputStream.use { input ->
-            FileOutputStream(tmpFile).use { output ->
+            FileOutputStream(tmpFile).use { out ->
                 while (true) {
                     val read = input.read(buffer)
                     if (read <= 0) break
-                    output.write(buffer, 0, read)
+                    out.write(buffer, 0, read)
+                    total += read
                 }
-                output.flush()
+                out.flush()
             }
         }
-        if (tmpFile.length() <= 0L) {
+        if (total <= 0L) {
             tmpFile.delete()
-            return false
+            return DownloadResult.FAILED
         }
         if (outFile.exists()) outFile.delete()
         tmpFile.renameTo(outFile)
+        DownloadResult.SAVED
     } catch (_: Exception) {
         tmpFile.delete()
-        false
-    } finally {
-        conn.disconnect()
+        DownloadResult.FAILED
     }
 }
 
